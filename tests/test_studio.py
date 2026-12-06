@@ -187,3 +187,27 @@ def test_mflux_missing_command_is_reported(tmp_path):
     with pytest.raises(Exception) as e:
         asyncio.run(im.generate("x", "512x512"))
     assert "not found" in str(e.value)
+
+
+def test_render_yields_while_the_gpu_is_claimed():
+    ol, _ = fake_ollama()
+
+    async def claimed():
+        return "the Mac GPU is in use by fenix-kat-tuned:64k"
+
+    with TestClient(create_app(settings(), ol, gpu_check=claimed)) as c:
+        r = c.post("/render", json={"theme": "x"}, headers={"Authorization": "Bearer t0ken"})
+    assert r.status_code == 503
+    assert "fenix-kat-tuned" in r.json()["detail"]
+
+
+def test_gpu_claimed_is_off_by_default_and_ignores_unreachable(monkeypatch):
+    import asyncio as _asyncio
+
+    from mezzotint.studio.server import gpu_claimed
+
+    s = settings()
+    assert _asyncio.run(gpu_claimed(s)) is None
+    s.yield_ollama = "http://127.0.0.1:9"
+    s.yield_health = ["http://127.0.0.1:9/health"]
+    assert _asyncio.run(gpu_claimed(s)) is None
