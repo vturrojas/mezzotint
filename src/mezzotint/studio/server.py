@@ -45,6 +45,12 @@ class Settings:
         self.image_size = os.environ.get("MEZZOTINT_IMAGE_SIZE", "1024x768")
         self.host = os.environ.get("MEZZOTINT_HOST", "0.0.0.0")
         self.port = int(os.environ.get("MEZZOTINT_PORT", "8765"))
+        # Yield the Mac's GPU to other work (the Fenix coding fleet): refuse to render while a
+        # local Ollama has a model with one of these name prefixes loaded, or while any of these
+        # health URLs answers 200. Empty means never yield.
+        self.yield_ollama = os.environ.get("MEZZOTINT_YIELD_OLLAMA", "")
+        self.yield_models = [m for m in os.environ.get("MEZZOTINT_YIELD_MODELS", "fenix-").split(",") if m]
+        self.yield_health = [u for u in os.environ.get("MEZZOTINT_YIELD_HEALTH", "").split(",") if u]
 
 
 class RenderRequest(BaseModel):
@@ -68,13 +74,37 @@ class RenderResponse(BaseModel):
     seconds: dict
 
 
+async def gpu_claimed(settings: Settings) -> str | None:
+    """Why the studio should not use the GPU now, or None. Unreachable endpoints never block."""
+    import httpx
+
+    async with httpx.AsyncClient(timeout=2.0, trust_env=False) as c:
+        if settings.yield_ollama and settings.yield_models:
+            try:
+                r = await c.get(f"{settings.yield_ollama.rstrip('/')}/api/ps")
+                names = [m.get("name", "") for m in r.json().get("models", [])] if r.status_code == 200 else []
+            except (httpx.HTTPError, ValueError):
+                names = []
+            for name in names:
+                if any(name.startswith(prefix) for prefix in settings.yield_models):
+                    return f"the Mac GPU is in use by {name}"
+        for url in settings.yield_health:
+            try:
+                if (await c.get(url)).status_code == 200:
+                    return f"the Mac GPU is in use ({url} is up)"
+            except httpx.HTTPError:
+                continue
+    return None
+
+
 def create_app(settings: Settings | None = None, ollama: Ollama | None = None,
-               imager: MfluxImager | None = None) -> FastAPI:
+               imager: MfluxImager | None = None, gpu_check=None) -> FastAPI:
     settings = settings or Settings()
     if not settings.token and not settings.insecure:
         raise SystemExit("MEZZOTINT_TOKEN is not set. Run deploy/mac/install.sh or export a token.")
 
     state: dict = {"ollama": ollama, "llm": None, "lock": asyncio.Lock(), "last": None}
+    check = gpu_check or (lambda: gpu_claimed(settings))
     if settings.image_backend == "mflux":
         imager = imager or MfluxImager(settings.image_model)
 
@@ -131,6 +161,10 @@ def create_app(settings: Settings | None = None, ollama: Ollama | None = None,
     async def render(req: RenderRequest, _: None = Depends(auth)):
         ol: Ollama = state["ollama"]
         style = get_style(req.style_id)
+        reason = await check()
+        if reason:
+            log.info("render skipped: %s", reason)
+            raise HTTPException(503, f"studio is yielding: {reason}; the current print stays up")
         async with state["lock"]:  # one GPU, one job at a time
             t0 = time.monotonic()
             if req.scene:
